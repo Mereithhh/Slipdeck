@@ -67,6 +67,17 @@ struct Preferences: View {
                             } catch { info = "开机启动设置失败，请确认已安装到「应用程序」" }
                         }))
             }
+            Section("卡片与操作") {
+                Picker("密度", selection: $model.density) {
+                    Text("紧凑").tag(0)
+                    Text("标准").tag(1)
+                    Text("宽松").tag(2)
+                }.pickerStyle(.segmented).onChange(of: model.density) { _, _ in model.persist() }
+                Toggle("单击直接粘贴（按住 ⌘ 或 ⇧ 多选）", isOn: $model.singleClick)
+                    .onChange(of: model.singleClick) { _, _ in model.persist() }
+                Text("搜索示例　今天 docker　app:Chrome　device:Studio　type:image").font(.caption)
+                Text("链接默认不访问网络。在预览中主动加载网页时才会连接目标网站。").font(.caption)
+            }
             Section("键盘操作") {
                 Text("方向键选取，⇧ 扩选，⌘1–9 快贴，⌘C 仅复制，空格预览。Tab 切换收藏板，⌘R 改名。")
                 Text("⇧⌘C 建立顺序队列，继续复制可追加。每按一次 ⌥⌘V 粘贴下一条，菜单栏可取消。备用键位以 ⌃⌥⌘C 建队。")

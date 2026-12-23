@@ -136,4 +136,85 @@ struct Filter {
     var query = "", kind = "", app = "", device = "", board = ""
     var since = 0.0
     var fuzzy = true
+    var smart: SmartGroup?
+    var remoteOnly = ""
+    var appAliases: [String] = []
+}
+
+struct SearchTerms {
+    var text = ""
+    var app = "", device = "", kind = ""
+    var today = false
+    var tokens: [String] = []
+    init(_ raw: String) {
+        guard raw.contains(":") || raw.contains("今天") || raw.localizedCaseInsensitiveContains("today") else {
+            text = raw
+            return
+        }
+        var words = [String]()
+        var word = ""
+        var quoted = false
+        func consume() {
+            defer { word = "" }
+            guard !word.isEmpty else { return }
+            if word == "今天" || word.lowercased() == "today" {
+                today = true
+            } else if let colon = word.firstIndex(of: ":"), word.last != ":" {
+                var value = String(word[word.index(after: colon)...])
+                if value.count >= 2, value.first == "\"", value.last == "\"" {
+                    value = String(value.dropFirst().dropLast())
+                }
+                guard !value.isEmpty else {
+                    words.append(word)
+                    return
+                }
+                switch word[..<colon].lowercased() {
+                case "app": app = value
+                case "device": device = value
+                case "type":
+                    guard
+                        let k = Kind.allCases.first(where: {
+                            $0 != .board && ($0.rawValue == value.lowercased() || $0.label == value)
+                        })
+                    else {
+                        words.append(word)
+                        return
+                    }
+                    kind = k.rawValue
+                default:
+                    words.append(word)
+                    return
+                }
+            } else {
+                words.append(word)
+                return
+            }
+            tokens.append(word)
+        }
+        for char in raw {
+            if char == "\"" { quoted.toggle() }
+            if char.isWhitespace && !quoted { consume() } else { word.append(char) }
+        }
+        consume()
+        text = tokens.isEmpty ? raw : words.joined(separator: " ")
+    }
+}
+
+enum SmartGroup: String, CaseIterable {
+    case json = "JSON"
+    case color = "颜色"
+    case command = "命令"
+    case pinned = "置顶"
+    var predicate: String {
+        switch self {
+        case .json: return "substr(trim(c.summary),1,1) in ('{','[') AND c.kind in ('code','rich','text')"
+        case .color:
+            return
+                "(length(trim(c.summary)) in (4,5,7,9) AND substr(trim(c.summary),1,1)='#' AND substr(trim(c.summary),2) NOT GLOB '*[^a-fA-F0-9]*')"
+        case .command:
+            return
+                "lower(trim(c.summary)) GLOB 'git *' OR lower(trim(c.summary)) GLOB 'docker *' OR lower(trim(c.summary)) GLOB 'kubectl *' OR lower(trim(c.summary)) GLOB 'brew *' OR lower(trim(c.summary)) GLOB 'npm *' OR lower(trim(c.summary)) GLOB 'sudo *' OR c.summary GLOB '#!/*'"
+        case .pinned: return "c.pin=1"
+        }
+    }
 }

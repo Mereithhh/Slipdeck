@@ -14,6 +14,13 @@ extension Engine {
         }
         target = NSWorkspace.shared.frontmostApplication
         focus = lab ? nil : FocusSnapshot(target)
+        destination =
+            !autoPaste
+            ? "↩ 复制"
+            : !AXIsProcessTrusted()
+                ? "缺少辅助功能权限 · ⌘C 复制"
+                : focus == nil || IsSecureEventInputEnabled()
+                    ? "未识别输入框 · ⌘C 复制" : "↩ 粘贴到 " + (target?.localizedName ?? "原应用")
         opening = board.changeCount
         session += 1
         filter = Filter()
@@ -32,8 +39,10 @@ extension Engine {
         generation += 1
         pendingSearch?.cancel()
         panel?.orderOut(nil)
-        preview = nil
-        previewImage = nil
+        pendingReturn = nil
+        modifiers = false
+        highlight = ""
+        endPreview()
         focusSearch = false
         dragging = nil
         quickIDs = []
@@ -58,7 +67,8 @@ extension Engine {
         pendingSearch?.cancel()
         generation += 1
         let g = generation
-        let f = filter
+        let f = parsedFilter()
+        highlight = SearchTerms(f.query).text.trimmingCharacters(in: .whitespacesAndNewlines)
         let reverse = fromEnd
         let offset = append ? rows.count : 0
         // Keep previously visible pages across incoming writes and leave space
@@ -80,6 +90,14 @@ extension Engine {
                     self.loading = false
                     self.groups = groups
                     self.applyPage(found, count: count, append: append)
+                    if let wait = self.pendingReturn {
+                        self.pendingReturn = nil
+                        if wait.generation == g, self.session == openSession, self.panel.isKeyWindow,
+                            !self.selection.isEmpty
+                        {
+                            self.deliver(self.selection, plain: wait.plain)
+                        }
+                    }
                 }
                 // Facets can scan the whole library. They are never required to draw the first card.
                 if !searching && !append {
@@ -95,6 +113,7 @@ extension Engine {
                 DispatchQueue.main.async {
                     guard g == self.generation else { return }
                     self.loading = false
+                    self.pendingReturn = nil
                     self.rows = []
                     self.selection = []
                     self.canPage = false
@@ -123,8 +142,7 @@ extension Engine {
             if !selection.allSatisfy(visible.contains) {
                 // Never replace a missing selection with another entry, even on a later refresh.
                 selection = []
-                preview = nil
-                previewImage = nil
+                endPreview()
                 report("列表已变化，请重新选择")
             }
         }
@@ -133,8 +151,7 @@ extension Engine {
         fromEnd = reverse
         selectOnLoad = true
         selection = []
-        previewImage = nil
-        preview = nil
+        endPreview()
         reload(searching: true)
     }
     func choose(_ i: Int, extend: Bool = false, toggle: Bool = false) {
@@ -148,7 +165,9 @@ extension Engine {
             selection = [id]
         }
         if (fromEnd ? i < 5 : i >= rows.count - 5) && !loading && canPage { reload(searching: true, append: true) }
-        if preview != nil { showPreview(id) }
+        if preview != nil || previewBusy {
+            if selection.count == 1, let current = selection.first { showPreview(current) } else { endPreview() }
+        }
     }
     func switchGroup(_ delta: Int) {
         let all = [""] + groups.map(\.id)
@@ -157,6 +176,10 @@ extension Engine {
     }
     func selected(_ id: String) -> [String] { selectionIndex[id] != nil ? selection : [id] }
     func handle(_ e: NSEvent) -> Bool {
+        if e.type == .flagsChanged {
+            if modifiers != e.modifierFlags.contains(.command) { modifiers = e.modifierFlags.contains(.command) }
+            return false
+        }
         if e.type == .scrollWheel {
             guard preview == nil, abs(e.scrollingDeltaY) > abs(e.scrollingDeltaX), !e.hasPreciseScrollingDeltas else {
                 return false
@@ -169,7 +192,37 @@ extension Engine {
         let cmd = e.modifierFlags.contains(.command)
         let shift = e.modifierFlags.contains(.shift)
         let key = Int(e.keyCode)
+        if editText != nil {
+            if key == kVK_Escape {
+                editText = nil
+                return true
+            }
+            if cmd && (key == kVK_Return || key == kVK_ANSI_KeypadEnter) {
+                sendEdit()
+                return true
+            }
+            return false
+        }
+        if previewBusy && (key == kVK_Return || key == kVK_ANSI_KeypadEnter || cmd && key == kVK_ANSI_C) {
+            return true
+        }
         if cmd, preview != nil && key == kVK_ANSI_A { return false }
+        if cmd, preview != nil, key == kVK_ANSI_C, !shift, let text = panel.firstResponder as? NSTextView,
+            text.selectedRange().length > 0
+        {
+            let selected = (text.string as NSString).substring(with: text.selectedRange())
+            deliver(selection, plain: true, copyOnly: true, replacement: selected)
+            return true
+        }
+        if !e.isARepeat,
+            loading && selectOnLoad && !filter.query.isEmpty
+                && e.modifierFlags.intersection([.command, .option, .control]).isEmpty
+                && (key == kVK_Return || key == kVK_ANSI_KeypadEnter)
+        {
+            pendingReturn = (generation, shift)
+            return true
+        }
+        pendingReturn = nil
         if cmd, !e.modifierFlags.intersection([.control, .option]).isEmpty { return false }
         if loading
             && ((cmd && [kVK_ANSI_C, kVK_ANSI_R, kVK_Delete, kVK_ANSI_Y].contains(key))
@@ -184,7 +237,7 @@ extension Engine {
         let number =
             e.charactersIgnoringModifiers.flatMap { Int($0) } ?? digits.firstIndex(of: Int(e.keyCode)).map { $0 + 1 }
         if cmd, let n = number, n > 0, n <= 9 {
-            guard preview == nil, !loading, selection.count <= 1, n <= quickIDs.count,
+            guard preview == nil, !previewBusy, !loading, selection.count <= 1, n <= quickIDs.count,
                 rows.contains(where: { $0.id == quickIDs[n - 1] })
             else { return true }
             deliver([quickIDs[n - 1]], plain: shift)
@@ -202,9 +255,8 @@ extension Engine {
                     deliver(selection, copyOnly: true)
                 }
             case kVK_ANSI_Y:
-                if preview != nil {
-                    preview = nil
-                    previewImage = nil
+                if preview != nil || previewBusy {
+                    endPreview()
                 } else if let id = selection.last {
                     showPreview(id)
                 }
@@ -212,7 +264,7 @@ extension Engine {
             case kVK_ANSI_R: if let c = rows.first(where: { $0.id == selection.last }) { rename(c) }
             case kVK_ANSI_N where shift: newBoard()
             case kVK_ANSI_A where filter.query.isEmpty:
-                let f = filter
+                let f = parsedFilter()
                 let g = generation
                 guard !loading else { return true }
                 let previous = selection
@@ -231,6 +283,7 @@ extension Engine {
                     }
                 }
             case kVK_ANSI_F:
+                endPreview()
                 focusSearch = false
                 DispatchQueue.main.async { self.focusSearch = true }
             case kVK_LeftArrow: switchGroup(-1)
@@ -245,23 +298,25 @@ extension Engine {
         }
         switch key {
         case kVK_Escape:
-            if preview != nil {
-                preview = nil
-                previewImage = nil
+            if preview != nil || previewBusy {
+                endPreview()
             } else {
                 closePanel()
             }
         case kVK_Return, kVK_ANSI_KeypadEnter: deliver(selection, plain: shift)
         case kVK_Tab: switchGroup(shift ? -1 : 1)
         case kVK_LeftArrow, kVK_RightArrow:
-            if !filter.query.isEmpty && focusSearch && !e.modifierFlags.contains(.option) { return false }
+            if preview == nil && !previewBusy && !filter.query.isEmpty && focusSearch
+                && !e.modifierFlags.contains(.option)
+            {
+                return false
+            }
             choose(i + (key == kVK_LeftArrow ? -1 : 1), extend: shift)
         case kVK_DownArrow, kVK_UpArrow: choose(i + (key == kVK_DownArrow ? 1 : -1), extend: shift)
         case kVK_Space:
-            if !filter.query.isEmpty && focusSearch { return false }
-            if preview != nil {
-                preview = nil
-                previewImage = nil
+            if preview == nil && !previewBusy && !filter.query.isEmpty && focusSearch { return false }
+            if preview != nil || previewBusy {
+                endPreview()
             } else if let id = selection.last {
                 showPreview(id)
             }
@@ -269,36 +324,69 @@ extension Engine {
         }
         return true
     }
+    func endPreview() {
+        previewSerial += 1
+        editText = nil
+        previewBusy = false
+        preview = nil
+        previewImage = nil
+        if panel?.expanded == true {
+            panel.expanded = false
+            refitPanel()
+            if panel.isVisible { focusSearch = true }
+        }
+    }
     func showPreview(_ key: String) {
         let n = session
-        let request = generation
+        previewSerial += 1
+        let request = previewSerial
+        previewBusy = true
+        preview = nil
+        previewImage = nil
+        editText = nil
+        focusSearch = false
+        panel?.expanded = true
+        refitPanel()
         q.async {
-            guard let clip = try? self.store.get(key), !clip.removed else { return }
-            let image = Clipboard.thumbnail(clip, size: 1200)
+            let result = try? self.store.get(key)
+            let image = result.flatMap { Clipboard.thumbnail($0, size: 3000) }
             DispatchQueue.main.async {
-                guard self.session == n, self.generation == request, self.selection.last == key else { return }
+                guard self.session == n, self.previewSerial == request else { return }
+                guard self.selection.last == key, let clip = result, !clip.removed else {
+                    self.endPreview()
+                    return
+                }
+                self.previewBusy = false
                 self.preview = clip
                 self.previewImage = image.map { NSImage(cgImage: $0, size: .zero) }
             }
         }
     }
-    func thumbnail(_ key: String, then: @escaping (NSImage) -> Void) {
+    func thumbnail(_ key: String, then: @escaping (NSImage, String) -> Void) {
         if let cached = imageCache.object(forKey: key as NSString) {
-            then(cached)
+            then(cached, cached.accessibilityDescription ?? "")
             return
         }
         let n = session
         q.async {
             guard let c = try? self.store.get(key), let image = Clipboard.thumbnail(c, size: 480) else { return }
+            let size = Appearance.size(c)
             DispatchQueue.main.async {
                 guard n == self.session else { return }
                 let result = NSImage(cgImage: image, size: .zero)
                 self.imageCache.setObject(result, forKey: key as NSString, cost: image.width * image.height * 4)
-                then(result)
+                result.accessibilityDescription = size
+                then(result, size)
             }
         }
     }
-    func deliver(_ ids: [String], plain: Bool = false, copyOnly: Bool = false, next: Bool = false) {
+    func deliver(
+        _ ids: [String], plain: Bool = false, copyOnly: Bool = false, next: Bool = false, replacement: String? = nil
+    ) {
+        if !next && editText != nil && replacement == nil { return }
+        guard next || (!previewBusy && (preview == nil || replacement != nil || ids == [preview?.id ?? ""])) else {
+            return
+        }
         guard !sending, !ids.isEmpty, !locked, !privacy, !lab else { return }
         guard next || (!loading && panel.isKeyWindow) else {
             NSSound.beep()
@@ -307,6 +395,7 @@ extension Engine {
         let previous = next ? NSWorkspace.shared.frontmostApplication : target
         let original = next ? FocusSnapshot(previous) : focus
         let expected = next ? board.changeCount : opening
+        let initialPreview = previewSerial
         let n = session
         let paste = autoPaste && !copyOnly
         sending = true
@@ -320,11 +409,17 @@ extension Engine {
                     guard size <= byteLimit else { throw Fault.oversize }
                     payload.append(item)
                 }
+                if let replacement {
+                    guard !replacement.isEmpty, ids.count == 1 else { throw Fault.format }
+                    payload = [try Clip.make([[textType: Data(replacement.utf8)]], app: "Slipdeck", device: "")]
+                }
                 let clips = payload
                 DispatchQueue.main.async {
                     var posting = false
                     defer { if !posting { self.sending = false } }
-                    guard self.session == n, !self.locked, !self.privacy, next || self.panel.isKeyWindow else {
+                    guard self.session == n, !self.locked, !self.privacy,
+                        next || (self.panel.isKeyWindow && self.previewSerial == initialPreview)
+                    else {
                         return
                     }
                     if paste {

@@ -30,10 +30,15 @@ import Network
             try Clip.make([[textType: Data("synthetic/\(t)".utf8)]], app: "test", device: isServer ? "A" : "B")
         }
         let change = DispatchSemaphore(value: 0)
+        var receivedCard = ""
         let ready = DispatchSemaphore(value: 0)
         func start() {
             let l = Link(db, peer, key, queue)
             link = l
+            l.onCard = {
+                receivedCard = $0
+                change.signal()
+            }
             l.onChange = { change.signal() }
             l.status = { s in if s == "等待另一台 Mac" || s == "已连接" { ready.signal() } }
             l.start()
@@ -71,6 +76,12 @@ import Network
                         db = nil
                         try open()
                     }
+                case "sendCard":
+                    let id = try record(label).id
+                    try queue.sync { guard link?.offerCard(id) == true else { throw Fault.format } }
+                case "receiveCard":
+                    let id = try record(label).id
+                    try expect { receivedCard == id }
                 case "write":
                     try queue.sync {
                         try db.add(record(label))

@@ -264,7 +264,36 @@ final class Store {
             conditions.append("c.time>=?")
             args.append(f.since)
         }
-        let term = Self.normal(f.query.trimmingCharacters(in: .whitespacesAndNewlines))
+        let parsed = SearchTerms(f.query)
+        if let smart = f.smart { conditions.append("(" + smart.predicate + ")") }
+        if !f.remoteOnly.isEmpty {
+            conditions.append("c.device!='' AND c.device!=?")
+            args.append(f.remoteOnly)
+        }
+        if !parsed.app.isEmpty {
+            var predicate = "instr(lower(c.app),lower(?))>0"
+            args.append(parsed.app)
+            for alias in f.appAliases.prefix(64) {
+                predicate += " OR c.app=?"
+                args.append(alias)
+            }
+            conditions.append("(" + predicate + ")")
+        }
+        if !parsed.device.isEmpty {
+            conditions.append("instr(lower(c.device),lower(?))>0")
+            args.append(parsed.device)
+        }
+        if !parsed.kind.isEmpty {
+            conditions.append("c.kind=?")
+            args.append(parsed.kind)
+        }
+        if parsed.today {
+            let start = Calendar.current.startOfDay(for: Date())
+            conditions.append("c.time>=? AND c.time<?")
+            args.append(start.timeIntervalSince1970)
+            args.append(Calendar.current.date(byAdding: .day, value: 1, to: start)!.timeIntervalSince1970)
+        }
+        let term = Self.normal(parsed.text.trimmingCharacters(in: .whitespacesAndNewlines))
         let order: String
         if reverse {
             order = f.board.isEmpty ? "c.pin,c.time,c.id DESC" : "c.pin,c.rank,c.time,c.id DESC"
@@ -283,7 +312,7 @@ final class Store {
         let match = "AND c.rev IN (SELECT rowid FROM words WHERE deck_match(value,?))"
         func prefixPage(_ needle: Data) throws -> [T]? {
             if limit > 0 && limit <= 128 && offset == 0 && f.app.isEmpty && f.device.isEmpty && f.kind.isEmpty
-                && f.since == 0
+                && args.count == (f.board.isEmpty ? 0 : 1)
             {
                 let index = f.board.isEmpty ? "recent" : "grouped"
                 let prefix = f.board.isEmpty ? "removed=0" : "removed=0 AND board=?"

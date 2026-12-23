@@ -30,7 +30,7 @@ import os
             let engine = try Engine(at: root, lab: lab)
             app.delegate = engine
             if lab {
-                DispatchQueue.main.async {
+                Task { @MainActor in
                     if args[1] == "--startup-lab" {
                         engine.board.releaseGlobally()
                         print("ready")
@@ -53,7 +53,7 @@ import os
                     }
                     do {
                         engine.setupPanel()
-                        try Lab.run(engine, root)
+                        try await Lab.run(engine, root)
                         // A deferred resign-key callback must leave an already closed delivery intact.
                         engine.closePanel()
                         let token = engine.session

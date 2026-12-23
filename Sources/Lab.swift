@@ -3,14 +3,14 @@ import Carbon
 
 // Offscreen integration harness. No access to NSPasteboard.general, hotkeys or AX.
 enum Lab {
-    static func run(_ engine: Engine, _ root: URL) throws {
+    @MainActor static func run(_ engine: Engine, _ root: URL) async throws {
         guard engine.lab, let view = engine.panel?.contentView else { throw Fault.format }
         print("named clipboard")
         let pb = engine.board
         let samples = [
             "在新窗口查看本周的设计评审记录，整理好以后一起讨论。", "https://example.org/design/motion",
             "func shift(_ n: Int) -> Int {\n    return n + 1\n}", "A quiet afternoon\nSaturday, 3 PM\nRoom 204",
-            "一份小小的灵感清单",
+            "#4978F2",
         ]
         let apps = [
             "com.apple.Notes", "com.apple.Safari", "com.apple.Terminal", "com.apple.TextEdit", "com.apple.Notes",
@@ -20,7 +20,9 @@ enum Lab {
         for i in samples.indices.reversed() {
             pb.clearContents()
             pb.setString(samples[i], forType: .string)
-            let c = try Clipboard.capture(pb, app: apps[i], device: "Lab", excluded: [])
+            var c = try Clipboard.capture(pb, app: apps[i], device: i == 3 ? "Mac" : "Lab", excluded: [])
+            c.time -= Double([60, 360, 720, 1200, 1500][i])
+            if i == 1 { c.title = "Motion Design" }
             try engine.store.add(c)
         }
         engine.applyPage(try engine.store.search(limit: 81), count: 80, append: false)
@@ -56,6 +58,7 @@ enum Lab {
             with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: engine.panel.windowNumber,
             context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 124)!
         guard engine.handle(key), engine.selection.first == engine.rows[1].id else { throw Fault.format }
+        try await interactions(engine, root)
         print("measurements")
         var capture = [Double]()
         var paste = [Double]()
@@ -82,6 +85,92 @@ enum Lab {
             print(name, "p95 ms", String(format: "%.3f", list.sorted()[94]))
         }
         try pages(engine)
+    }
+    @MainActor private static func interactions(_ e: Engine, _ root: URL) async throws {
+        func check(_ pass: Bool, _ label: String) throws {
+            if !pass {
+                print("failed", label)
+                throw Fault.format
+            }
+        }
+        func drain() async {
+            await withCheckedContinuation { (resume: CheckedContinuation<Void, Never>) in
+                e.q.async { DispatchQueue.main.async { resume.resume() } }
+            }
+        }
+        let tiny = Appearance.width(1474, 0)
+        let standard = Appearance.width(1474, 1)
+        let big = Appearance.width(1474, 2)
+        try check(tiny < standard && standard < big, "densities")
+        for space: CGFloat in [1474, 1882, 762, 3402] {
+            for density in 0...2 {
+                let count = (space + 12) / (Appearance.width(space, density) + 12)
+                try check(abs(count - count.rounded()) < 0.001, "whole columns")
+            }
+        }
+        try check(
+            Appearance.language("func a() {}") == "Swift" && Appearance.color("#e08") != nil
+                && Appearance.color("#xyz") == nil, "code + color")
+        let json = #"{"code":123,"enabled":true}"#
+        try check(Appearance.pretty(json)?.contains("\n") == true && Appearance.pretty("hello") == nil, "JSON")
+        let styled = Appearance.styled("本地 👋 swift", query: "Swift", code: false)
+        try check(styled.runs.contains { $0.backgroundColor != nil }, "highlight")
+        let last = e.rows[1]
+        let first = e.rows[0]
+        e.selection = [first.id]
+        e.showPreview(first.id)
+        e.choose(1)
+        try check(e.preview == nil && e.previewBusy, "no stale preview")
+        await drain()
+        try check(e.preview?.id == last.id, "preview after navigation")
+        e.panel.setContentSize(NSSize(width: 1152, height: 760))
+        e.panel.contentView?.layoutSubtreeIfNeeded()
+        e.choose(2)
+        await drain()
+        try check(e.preview?.id == e.rows[2].id, "code preview")
+        if let view = e.panel.contentView, let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) {
+            view.cacheDisplay(in: view.bounds, to: rep)
+            try rep.representation(using: .png, properties: [:])?.write(
+                to: root.appendingPathComponent("preview.png"))
+        }
+        e.editText = "temporary"
+        let escape = NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: e.panel.windowNumber,
+            context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false,
+            keyCode: UInt16(kVK_Escape))!
+        try check(e.handle(escape) && e.editText == nil && e.preview != nil, "cancel edit")
+        try check(e.handle(escape) && !e.panel.expanded && e.preview == nil, "dismiss preview")
+        e.panel.setContentSize(NSSize(width: 1280, height: 324))
+        let raw = String(repeating: "generated sample ", count: 85)
+        let long = try Clip.make([[textType: Data(raw.utf8)]], app: "test", device: "Lab")
+        try e.q.sync { try e.store.add(long) }
+        let drag = e.provider(long)
+        let exported: Data? = await withCheckedContinuation { done in
+            drag.loadDataRepresentation(forTypeIdentifier: textType) { data, _ in done.resume(returning: data) }
+        }
+        try check(exported == Data(raw.utf8), "drag full text")
+        let link = try e.q.sync { try e.store.get(last.id)! }
+        try check(Engine.dragData(link, "public.url") == Data(last.text.utf8), "link drag")
+        let fileURL = root.appendingPathComponent("preview.png")
+        let file = try Clip.make([[fileType: fileURL.dataRepresentation]], app: "test", device: "Lab")
+        try check(Engine.dragData(file, fileType) == fileURL.dataRepresentation, "file drag")
+        let bytes = try Data(contentsOf: fileURL)
+        let img = try Clip.make([["public.png": bytes]], app: "test", device: "Lab")
+        try check(Engine.dragData(img, "public.png") == bytes && !Appearance.size(img).isEmpty, "image drag")
+        e.syncPaused = false
+        let old = e.board.changeCount
+        e.incoming = (long.id, "A", UUID())
+        try check(e.board.changeCount == old, "incoming card does not overwrite pasteboard")
+        e.acceptCard()
+        await drain()
+        try check(e.incoming == nil, "receiver completed")
+        try check(e.board.string(forType: .string) == raw, "accept into named pasteboard")
+        e.syncPaused = true
+        e.notice = ""
+        try check(try e.q.sync { try e.store.get(first.id)?.text == first.text }, "original preserved")
+        print(
+            "3 densities, rich text highlighting, preview races, temporary edit, 4 drag formats and explicit receive OK"
+        )
     }
     private static func pages(_ engine: Engine) throws {
         let items = try engine.store.search(limit: 500)

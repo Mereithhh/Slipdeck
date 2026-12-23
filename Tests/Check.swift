@@ -159,7 +159,10 @@ func core(_ dir: URL) throws {
                 try stress(dir)
                 return
             }
-            if args.contains("mixed") { try mixed(dir); return }
+            if args.contains("mixed") {
+                try mixed(dir)
+                return
+            }
             if args.contains("bench") {
                 try benchmark(dir)
                 return
@@ -172,6 +175,7 @@ func core(_ dir: URL) throws {
             try migrationTest(dir)
             try importRecovery(dir)
             try pasteboardTest(dir)
+            try facetTest(dir)
             try networkTest(dir)
             try transferTest(dir)
         } catch {

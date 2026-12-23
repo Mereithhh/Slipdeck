@@ -46,6 +46,9 @@ private struct Wire: Codable {
     var pull: Pull?
     var chunk: Segment?
     var ping: Bool?
+    var acceptsCards: Bool?
+    var card: String?
+    var received: String?
 }
 final class Link {
     let store: Store, peer: Peer, q: DispatchQueue
@@ -69,7 +72,24 @@ final class Link {
     var frameDelay: TimeInterval = 0
     var heartbeatPeriod: TimeInterval = 20
     var progress: ((Int) -> Void)?
+    private var supportsCards = false
+    var onCard: ((String) -> Void)?
+    var onReceipt: ((String) -> Void)?
+    private var pendingCard: (id: String, rev: Int64, expires: DispatchTime)?
+
+    // Only reference an existing synced card. Never transfer a second copy of its payload.
+    func offerCard(_ id: String) -> Bool {
+        guard supportsCards, remote != nil, connection != nil,
+            let rev = try? store.sql.scalar("SELECT rev FROM clips WHERE id=? AND removed=0 AND kind!='board'", [id]),
+            rev > 0
+        else { return false }
+        pendingCard = (id, rev, .now() + 30)
+        notify()
+        return true
+    }
     private func resetTransfers() {
+        pendingCard = nil
+        supportsCards = false
         download = nil
         upload = nil
         inFlight = nil
@@ -179,7 +199,7 @@ final class Link {
                     return
                 }
                 self.lastTraffic = .now()
-                self.send(Wire(from: self.store.id))
+                self.send(Wire(from: self.store.id, acceptsCards: self.onCard != nil))
                 self.receive(c)
                 let timer = DispatchSource.makeTimerSource(queue: self.q)
                 self.heartbeat = timer
@@ -261,11 +281,25 @@ final class Link {
         lastTraffic = .now()
         if remote == nil {
             remote = msg.from
+            supportsCards = msg.acceptsCards == true
             status("已连接")
             try acknowledge(msg.from)
             return
         }
         if msg.ping == true { return }
+        if let id = msg.card {
+            guard id.utf8.count <= 256, let onCard,
+                let clip = try store.get(id, full: false), !clip.isBoard, !clip.removed
+            else { return }
+            onCard(id)
+            send(Wire(from: store.id, received: id))
+            return
+        }
+        if let id = msg.received {
+            guard id.utf8.count <= 256 else { return }
+            onReceipt?(id)
+            return
+        }
         lastProgress = .now()
         if let after = msg.cursor {
             guard after >= 0 else { throw Fault.format }
@@ -327,6 +361,10 @@ final class Link {
     func notify() {
         guard let after = requested, let c = connection, inFlight == nil else { return }
         do {
+            if let card = pendingCard, after >= card.rev {
+                pendingCard = nil
+                if card.expires > .now() { send(Wire(from: store.id, card: card.id)) }
+            }
             let batch = try store.batch(after: after)
             guard !batch.clips.isEmpty else {
                 if download == nil { status("已同步") }

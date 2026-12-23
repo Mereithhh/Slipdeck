@@ -5,9 +5,10 @@ import SwiftUI
 
 final class DeckPanel: NSPanel {
     // Use logical screen points. Respect a side-mounted Dock and displays left of the primary.
+    var expanded = false
     func fit(to area: NSRect) {
         guard area.width > 0, area.height > 0 else { return }
-        let height = min(324, area.height)
+        let height = min(expanded ? min(910, max(324, area.height - 24)) : 324, max(0, area.height))
         let gap = min(12, area.height - height)
         setFrame(NSRect(x: area.minX, y: area.minY + gap, width: area.width, height: height), display: isVisible)
     }
@@ -40,7 +41,21 @@ final class Engine: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     var capturing = false
     @Published var locked = false
     var sending = false, presenting = false
+    var dragToken = UUID().uuidString
     var dragging: String?
+    var previewSerial = 0
+    var pendingReturn: (generation: Int, plain: Bool)?
+    @Published var editText: String?
+    @Published var previewBusy = false
+    @Published var modifiers = false
+    @Published var density = 1
+    @Published var singleClick = false
+    @Published var destination = ""
+    @Published var incoming: (id: String, name: String, token: UUID)?
+    @Published var localDevice = ""
+    @Published var highlight = ""
+    var onlineEpoch = 0
+    var aliases: [String: String] = [:]
     var lastClean = Date.distantPast
     var canPage = true
     @Published var loading = false
@@ -91,6 +106,9 @@ final class Engine: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         super.init()
         imageCache.totalCostLimit = 8 * 1024 * 1024
         defaults.register(defaults: ["days": 30, "limit": 100000, "autoPaste": true, "syncPaused": true])
+        density = defaults.object(forKey: "density") == nil ? 1 : defaults.integer(forKey: "density")
+        singleClick = defaults.bool(forKey: "singleClick")
+        localDevice = lab ? "Lab" : deviceName
         fast = defaults.bool(forKey: "fast")
         active = defaults.bool(forKey: "active")
         privacy = defaults.bool(forKey: "privacy")
@@ -117,6 +135,8 @@ final class Engine: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             "privacy": privacy, "active": active, "paused": paused, "syncPaused": syncPaused, "autoPaste": autoPaste,
             "recognize": recognize,
         ] { defaults.set(v, forKey: k) }
+        defaults.set(density, forKey: "density")
+        defaults.set(singleClick, forKey: "singleClick")
         defaults.set(fast, forKey: "fast")
         defaults.set(excluded, forKey: "excluded")
         defaults.set(try? JSONEncoder().encode(peers), forKey: "peers")
@@ -187,7 +207,8 @@ final class Engine: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         host.sizingOptions = []
         p.contentView = host
         panel = p
-        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .scrollWheel]) { [weak self] event in
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .scrollWheel, .flagsChanged]) {
+            [weak self] event in
             guard let self, self.panel.isKeyWindow else { return event }
             return self.handle(event) ? nil : event
         }
@@ -209,6 +230,7 @@ final class Engine: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     @objc func lock(_ n: Notification) {
         suspended.insert(n.name.rawValue)
         locked = true
+        dragToken = UUID().uuidString
         closePanel()
         preferences?.orderOut(nil)
         cancelStack()
@@ -231,7 +253,8 @@ final class Engine: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     func rebuildMenu() {
         guard let status else { return }
         status.button?.image = NSImage(
-            systemSymbolName: privacy || paused || !active ? "pause.rectangle" : "rectangle.stack",
+            systemSymbolName: incoming != nil && !privacy && !locked
+                ? "tray.and.arrow.down.fill" : privacy || paused || !active ? "pause.rectangle" : "rectangle.stack",
             accessibilityDescription: "Slipdeck")
         let menu = NSMenu()
         func item(_ title: String, _ action: Selector) {
@@ -239,6 +262,10 @@ final class Engine: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             m.target = self
         }
         item("显示历史记录", #selector(toggle))
+        if let incoming, !locked, !privacy, !syncPaused {
+            item("接收来自 \(incoming.name) 的剪贴板内容", #selector(acceptCard))
+            item("忽略这次发送", #selector(dismissCard))
+        }
         if waitingStack || !stack.isEmpty {
             item("依次粘贴下一条（余 \(stack.count)）", #selector(pasteNext))
             item("结束顺序粘贴", #selector(cancelStack))
@@ -263,6 +290,7 @@ final class Engine: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     }
     @objc func togglePrivate() {
         privacy.toggle()
+        dragToken = UUID().uuidString
         cancelStack()
         closePanel()
         configure()
@@ -325,7 +353,7 @@ final class Engine: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
     func updateHealth() {
         guard !lab else { return }
         var flags: [String: Int] = [
-            "pid": Int(getpid()), "historyKey": keys.refs[1] != nil ? 1 : 0,
+            "version": 4, "pid": Int(getpid()), "historyKey": keys.refs[1] != nil ? 1 : 0,
             "stackKey": keys.refs[2] != nil ? 1 : 0, "recording": timer == nil ? 0 : 1,
             "accessibility": AXIsProcessTrusted() ? 1 : 0,
             "login": SMAppService.mainApp.status.rawValue,
@@ -404,6 +432,10 @@ final class Engine: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
         }
     }
     func connect() {
+        onlineEpoch += 1
+        let epoch = onlineEpoch
+        incoming = nil
+        rebuildMenu()
         let list = peers
         let off = syncPaused || privacy || locked || lab
         states = [:]
@@ -418,8 +450,27 @@ final class Engine: NSObject, ObservableObject, NSApplicationDelegate, NSWindowD
             for p in list {
                 do {
                     let link = Link(self.store, p, try Keys.load(p.id), self.q)
+                    link.onCard = { [weak self] id in
+                        DispatchQueue.main.async {
+                            guard let self, self.onlineEpoch == epoch, !self.locked, !self.privacy, !self.syncPaused
+                            else { return }
+                            let token = UUID()
+                            self.incoming = (id, p.name, token)
+                            self.rebuildMenu()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in
+                                if self?.incoming?.token == token { self?.dismissCard() }
+                            }
+                        }
+                    }
+                    link.onReceipt = { [weak self] _ in
+                        DispatchQueue.main.async {
+                            guard let self, self.onlineEpoch == epoch else { return }
+                            self.report("已送达，等待对方在菜单栏接收")
+                        }
+                    }
                     link.status = { [weak self] s in
                         DispatchQueue.main.async {
+                            guard self?.onlineEpoch == epoch else { return }
                             self?.states[p.id] = s
                             self?.updateHealth()
                         }

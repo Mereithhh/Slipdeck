@@ -1,0 +1,16 @@
+build/
+.DS_Store
+*.sqlite*
+*.db*
+*.log
+*.archive
+*.slipdeck
+*.partial
+.slipdeck-import-*/
+.slipdeck-export-*/
+Incoming-*/
+Backups/
+*.key
+*.p12
+.env*
+__pycache__/

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>Slipdeck</string>
+<key>CFBundleIdentifier</key><string>cv.wang.slipdeck</string>
+<key>CFBundleExecutable</key><string>Slipdeck</string>
+<key>CFBundleIconFile</key><string>Slipdeck.icns</string>
+<key>CFBundleShortVersionString</key><string>0.3.2</string>
+<key>CFBundleVersion</key><string>5</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>LSUIElement</key><true/>
+<key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSLocalNetworkUsageDescription</key><string>仅在启用配对后，用于在你的 Mac 之间同步历史和收藏。</string>
+<key>NSPasteboardUsageDescription</key><string>仅在开启记录后保存新复制的内容，供你搜索和粘贴。</string>
+</dict></plist>
